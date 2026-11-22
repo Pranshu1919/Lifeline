@@ -10,8 +10,11 @@ CrisisMMD_v2.0/
 uploads/*
 !uploads/.gitkeep
 
-# Docs and synopsis generation scripts not needed at runtime
+# Docs, reports, and generation scripts not needed at runtime
 *.docx
+*.pdf
+*.zip
+*_Overleaf/
 generate_*.py
 build_*.py
 create_*.py

@@ -1,13 +1,33 @@
 /* Custom LifeLine Styles */
 
+.cat-btn {
+  transition: all 0.2s ease-in-out;
+}
+
 .cat-btn.active {
-  background-color: #ef4444 !important;
-  color: #ffffff !important;
-  border-color: #dc2626 !important;
+  background-color: #fee2e2 !important;
+  color: #dc2626 !important;
+  border-color: #ef4444 !important;
+  box-shadow: 0 4px 6px -1px rgba(239, 68, 68, 0.2) !important;
 }
 
 .cat-btn.active i {
+  color: #dc2626 !important;
+}
+
+.need-chip {
+  transition: all 0.2s ease-in-out;
+}
+
+.need-chip.active {
+  background-color: #0f172a !important;
   color: #ffffff !important;
+  border-color: #0f172a !important;
+  box-shadow: 0 2px 4px rgba(15, 23, 42, 0.25) !important;
+}
+
+.need-chip.active i {
+  color: #38bdf8 !important;
 }
 
 /* Custom Leaflet Map Pin Styles */

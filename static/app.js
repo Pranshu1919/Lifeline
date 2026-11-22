@@ -1,7 +1,7 @@
 // LifeLine High-Accuracy Emergency Intake & Multiple Media Engine
 let map, marker;
-let selectedCategory = "Flood";
-let selectedNeeds = ["Boat Evacuation"];
+let selectedCategory = "";
+let selectedNeeds = [];
 let mediaStream = null;
 let mediaRecorder = null;
 let recordedChunks = [];
@@ -116,9 +116,14 @@ function initCategoryBtns() {
   const catBtns = document.querySelectorAll('.cat-btn');
   catBtns.forEach(btn => {
     btn.addEventListener('click', () => {
-      catBtns.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      selectedCategory = btn.dataset.category;
+      if (btn.classList.contains('active')) {
+        btn.classList.remove('active');
+        selectedCategory = "";
+      } else {
+        catBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        selectedCategory = btn.dataset.category;
+      }
     });
   });
 }
@@ -497,6 +502,12 @@ function initFormSubmit() {
       return;
     }
 
+    if (!selectedCategory) {
+      alert("⚠️ Please select an Emergency Type (e.g., Flood, Fire, Earthquake, Storm, etc.).");
+      submitBtn.disabled = false;
+      return;
+    }
+
     if (!desc) {
       alert("⚠️ Please provide a brief situation description of the emergency.");
       if (descInput) descInput.focus();
@@ -523,6 +534,10 @@ function initFormSubmit() {
       await saveReportOffline(reportData);
       showOfflineModal();
       form.reset();
+      selectedCategory = "";
+      selectedNeeds = [];
+      document.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.need-chip').forEach(b => b.classList.remove('active'));
       attachedMedia = [];
       renderMediaGallery();
       submitBtn.disabled = false;
@@ -551,6 +566,10 @@ function initFormSubmit() {
       if (response.ok && res.status === 'success') {
         showOnlineModal(res, reportData);
         form.reset();
+        selectedCategory = "";
+        selectedNeeds = [];
+        document.querySelectorAll('.cat-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.need-chip').forEach(b => b.classList.remove('active'));
         attachedMedia = [];
         renderMediaGallery();
         if (mediaStream) {
