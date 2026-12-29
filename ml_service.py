@@ -631,6 +631,70 @@ def optimize_dispatch():
 
     return jsonify({'dispatch_plan': dispatch_plan})
 
+# ============================================================
+# UPGRADED ENDPOINTS LEARNED FROM LIFELINE 2.0 (ADDITIVE ONLY)
+# ============================================================
+try:
+    from composite_dedup import CompositeIncidentDeduplicator, compute_dhash
+    from hazard_routing import calculate_hazard_safe_route, rank_hospitals_by_eta_and_capacity
+    _deduplicator = CompositeIncidentDeduplicator()
+    print("✅ [ML Microservice] Composite Deduplicator (dHash + Event-Type Guard) & 9x9 Hazard Router loaded!")
+except Exception as _e:
+    _deduplicator = None
+    print(f"⚠️ [ML Microservice] Optional dedup/routing modules skipped: {_e}")
+
+@app.route('/api/check-duplicate', methods=['POST'])
+def api_check_duplicate():
+    if _deduplicator is None:
+        return jsonify({'error': 'Deduplication module unavailable'}), 503
+    data = request.get_json(force=True) or {}
+    report = dict(data.get('report') or {})
+    incidents = data.get('incidents') or []
+    img_path = report.get('image_path')
+    if img_path and os.path.exists(img_path) and not report.get('dhash'):
+        try:
+            report['dhash'] = compute_dhash(img_path)
+        except Exception:
+            pass
+    best = _deduplicator.find_best_match(report, incidents)
+    recycled_alerts = []
+    for inc in incidents:
+        ev = _deduplicator.evaluate(report, inc)
+        if ev.get('recycled_photo_alert'):
+            recycled_alerts.append({'incident_id': inc.get('id'), 'distance_km': ev['distance_km'], 'dhash_similarity': ev['image_similarity']})
+    return jsonify({
+        'is_duplicate': best is not None,
+        'best_match': best,
+        'recycled_photo_alerts': recycled_alerts,
+        'dhash': report.get('dhash'),
+    })
+
+@app.route('/api/safe-route', methods=['POST'])
+def api_safe_route():
+    data = request.get_json(force=True) or {}
+    try:
+        res = calculate_hazard_safe_route(
+            float(data['start_lat']), float(data['start_lon']),
+            float(data['end_lat']), float(data['end_lon']),
+            hazard_zones=data.get('hazard_zones') or [],
+        )
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+@app.route('/api/rank-hospitals', methods=['POST'])
+def api_rank_hospitals():
+    data = request.get_json(force=True) or {}
+    try:
+        ranked = rank_hospitals_by_eta_and_capacity(
+            float(data['incident_lat']), float(data['incident_lon']),
+            int(data.get('priority_level', 3)),
+            data.get('hospitals') or [],
+        )
+        return jsonify({'ranked_hospitals': ranked})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
 if __name__ == '__main__':
     print("====================================================")
     print("LifeLine CrisisMMD Dual ML Microservice on http://127.0.0.1:5000")

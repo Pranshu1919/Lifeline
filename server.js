@@ -823,6 +823,39 @@ app.post('/api/ml/optimize-dispatch', (req, res) => {
   });
 });
 
+// ============================================================
+// UPGRADED ML PROXY ENDPOINTS (DEDUP/dHash, 9x9 SAFE ROUTE, HOSPITAL RANK)
+// ============================================================
+app.post('/api/ml/check-duplicate', async (req, res) => {
+  try {
+    const out = await callMLMicroservice('/api/check-duplicate', req.body || {});
+    if (!out) return res.status(503).json({ error: 'ML deduplication service unavailable' });
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/ml/safe-route', async (req, res) => {
+  try {
+    const out = await callMLMicroservice('/api/safe-route', req.body || {});
+    if (!out) return res.status(503).json({ error: 'ML hazard-routing service unavailable' });
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/ml/rank-hospitals', async (req, res) => {
+  try {
+    const out = await callMLMicroservice('/api/rank-hospitals', req.body || {});
+    if (!out) return res.status(503).json({ error: 'ML hospital-ranking service unavailable' });
+    res.json(out);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 wss.on('connection', (ws) => {
   ws.send(JSON.stringify({ event: 'CONNECTED', message: 'LifeLine Server Active' }));
 });
