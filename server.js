@@ -7,6 +7,7 @@ const WebSocket = require('ws');
 const multer = require('multer');
 const sqlite3 = require('sqlite3').verbose();
 const httpNative = require('http');
+const { ensureNearbyStationsInDb } = require('./nearby_stations');
 
 const app = express();
 const server = http.createServer(app);
@@ -90,31 +91,46 @@ function haversine(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+function computeCapabilityScore(incident, unit) {
+  let capScore = 1.0;
+  const textCorpus = `${incident.category || ''} ${incident.description || ''} ${incident.demands || ''} ${incident.needs || ''}`.toLowerCase();
+  const capCorpus = `${unit.capabilities || ''} ${unit.type || ''}`.toLowerCase();
+
+  if (/flood|water|drown|submerged|river|overflow|boat/.test(textCorpus) && /boat|flood|water|evacuation/.test(capCorpus)) capScore += 5.0;
+  if (/fire|flame|smoke|burn|explosion|blaze/.test(textCorpus) && /fire|foam|tender|engine|extinguisher/.test(capCorpus)) capScore += 5.0;
+  if (/medical|injured|casualty|bleeding|heart|oxygen|doctor|hospital|ambulance|wound|trauma/.test(textCorpus) && /ambulance|medic|trauma|als|oxygen|paramedic/.test(capCorpus)) capScore += 5.0;
+  if (/earthquake|collapse|debris|rubble|trapped|building|structure/.test(textCorpus) && /ndrf|search|extrication|cutter|radar/.test(capCorpus)) capScore += 5.0;
+  if (/food|water|ration|starv|hunger|blanket|shelter|relief/.test(textCorpus) && /relief|truck|supplies|food|purification/.test(capCorpus)) capScore += 5.0;
+
+  return capScore;
+}
+
 // Proximity-First Nearest-Station & Capability-Matching Dispatch Engine
 function findBestStationUnit(incident, availableUnits) {
   let bestUnit = null;
-  let minEffTime = Infinity;
+  let minCost = Infinity;
   let bestDist = 0;
   let bestTime = 0;
 
   for (const u of availableUnits) {
     const distKm = haversine(u.latitude, u.longitude, incident.latitude, incident.longitude);
-    const speed = u.speed_kmh || 35.0;
+    let speed = u.speed_kmh || 35.0;
+    const cat = String(incident.category || '').toLowerCase();
+    if (/flood|fire|earthquake/.test(cat)) {
+      speed = Math.max(12.0, speed * 0.85);
+    }
     const timeMins = (distKm / speed) * 60.0;
+    const capScore = computeCapabilityScore(incident, u);
 
-    let capScore = 1.0;
-    const textCorpus = `${incident.category || ''} ${incident.description || ''} ${incident.demands || ''} ${incident.needs || ''}`.toLowerCase();
-    const capCorpus = `${u.capabilities || ''} ${u.type || ''}`.toLowerCase();
+    // Strictly proximity-first: actual travel minutes minus modest capability bonus (max ~8 mins).
+    // Steep penalty beyond 30 km ensures local stations always beat distant specialists.
+    const matchBonusMins = Math.min(10.0, (capScore - 1.0) * 1.6);
+    const effTravel = timeMins * (capScore > 1.0 ? 0.65 : 1.0);
+    const farPenalty = distKm <= 30.0 ? 0.0 : (distKm - 30.0) * 50.0;
+    const cost = effTravel + farPenalty - matchBonusMins;
 
-    if (/flood|water|drown|submerged|river|overflow|boat/.test(textCorpus) && /boat|flood|water|evacuation/.test(capCorpus)) capScore += 5.0;
-    if (/fire|flame|smoke|burn|explosion|blaze/.test(textCorpus) && /fire|foam|tender|engine|extinguisher/.test(capCorpus)) capScore += 5.0;
-    if (/medical|injured|casualty|bleeding|heart|oxygen|doctor|hospital|ambulance|wound|trauma/.test(textCorpus) && /ambulance|medic|trauma|als|oxygen|paramedic/.test(capCorpus)) capScore += 5.0;
-    if (/earthquake|collapse|debris|rubble|trapped|building|structure/.test(textCorpus) && /ndrf|search|extrication|cutter|radar/.test(capCorpus)) capScore += 5.0;
-    if (/food|water|ration|starv|hunger|blanket|shelter|relief/.test(textCorpus) && /relief|truck|supplies|food|purification/.test(capCorpus)) capScore += 5.0;
-
-    const effTime = timeMins / capScore;
-    if (effTime < minEffTime) {
-      minEffTime = effTime;
+    if (cost < minCost) {
+      minCost = cost;
       bestUnit = u;
       bestDist = distKm;
       bestTime = timeMins;
@@ -284,7 +300,7 @@ app.post('/api/incidents/report', upload.array('files', 20), async (req, res) =>
           `INSERT INTO incidents (incident_code, reporter_name, reporter_phone, description, demands, category, needs, text_severity, visual_severity, composite_severity, latitude, longitude, image_url, video_url, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [incCode, trimmedName, trimmedPhone, description, demands || '', inferredCat, needs || '', textSev, visualSev, compositeSev, lat, lng, imageUrl, videoUrl, 'QUEUED'],
-          function (err) {
+          async function (err) {
             if (err) return res.status(500).json({ error: err.message });
 
             const newInc = {
@@ -303,6 +319,9 @@ app.post('/api/incidents/report', upload.array('files', 20), async (req, res) =>
               video_url: videoUrl,
               status: 'QUEUED'
             };
+
+            // Ensure real nearby emergency stations exist in DB for THIS disaster location (via Overpass API if needed)
+            await ensureNearbyStationsInDb(db, lat, lng, 25);
 
             // Automated Nearest-Station Resource Allocation Engine
             db.all(`SELECT * FROM units WHERE status = 'AVAILABLE'`, [], async (err, availUnits) => {
@@ -389,6 +408,11 @@ app.post('/api/incidents/report', upload.array('files', 20), async (req, res) =>
                   rationale
                 });
 
+                const isFar = chosenDist > 30.0;
+                const dispatchMsg = isFar
+                  ? `Disaster verified. No local station found within 30 km; alerted nearest regional hub "${chosenStationName}" (${chosenDist} km away, ${chosenUnit.unit_code}). Please also dial 112 for immediate local dispatch.`
+                  : `Disaster verified. Nearest rescue station "${chosenStationName}" has immediately dispatched ${chosenUnit.type} (${chosenUnit.unit_code}) with essential life-saving supplies (${chosenDist} km away). ETA: ${chosenTime} mins.`;
+
                 return res.json({
                   status: 'success',
                   incident_code: incCode,
@@ -396,6 +420,7 @@ app.post('/api/incidents/report', upload.array('files', 20), async (req, res) =>
                   severity_level: Math.round(compositeSev * 10) / 10,
                   is_duplicate: false,
                   is_dispatched: true,
+                  is_far_dispatch: isFar,
                   assigned_unit: chosenUnit.unit_code,
                   unit_type: chosenUnit.type,
                   station_code: chosenStationCode,
@@ -403,7 +428,7 @@ app.post('/api/incidents/report', upload.array('files', 20), async (req, res) =>
                   distance_km: chosenDist,
                   travel_time_minutes: chosenTime,
                   supplies_dispatched: chosenSupplies,
-                  message: `Disaster verified. Nearest rescue station "${chosenStationName}" has immediately dispatched ${chosenUnit.type} (${chosenUnit.unit_code}) with essential life-saving supplies (${chosenDist} km away). ETA: ${chosenTime} mins.`
+                  message: dispatchMsg
                 });
               } else {
                 broadcastWS({ event: 'INCIDENT_ADDED', data: newInc });
@@ -497,6 +522,99 @@ app.get('/api/incidents/:code', (req, res) => {
   });
 });
 
+// Live Nearby Emergency Resources Endpoint (discovers real stations via OSM Overpass if needed)
+app.get('/api/nearby-resources', async (req, res) => {
+  try {
+    let lat = parseFloat(req.query.lat);
+    let lng = parseFloat(req.query.lng);
+    const code = (req.query.code || '').trim();
+    let incident = null;
+
+    if (code) {
+      incident = await new Promise((resolve) => {
+        db.get(`SELECT * FROM incidents WHERE incident_code = ?`, [code], (err, row) => resolve(err ? null : row));
+      });
+      if (incident && (isNaN(lat) || isNaN(lng))) {
+        lat = parseFloat(incident.latitude);
+        lng = parseFloat(incident.longitude);
+      }
+    }
+
+    if (isNaN(lat) || isNaN(lng)) {
+      return res.status(400).json({ error: 'Valid lat/lng or incident code is required.' });
+    }
+
+    const discovery = await ensureNearbyStationsInDb(db, lat, lng, 25);
+
+    const stations = await new Promise((resolve) => {
+      db.all(`SELECT * FROM emergency_stations WHERE status = 'ACTIVE'`, [], (err, rows) => resolve(err ? [] : (rows || [])));
+    });
+    const units = await new Promise((resolve) => {
+      db.all(`SELECT * FROM units`, [], (err, rows) => resolve(err ? [] : (rows || [])));
+    });
+
+    const cat = String((incident && incident.category) || req.query.category || '').toLowerCase();
+    const speedFactor = /flood|fire|earthquake/.test(cat) ? 0.85 : 1.0;
+
+    const nearestStations = stations.map(st => {
+      const distKm = haversine(lat, lng, st.latitude, st.longitude);
+      const stUnits = units.filter(u => u.station_code === st.station_code);
+      const availUnits = stUnits.filter(u => u.status === 'AVAILABLE');
+      const bestSpeed = stUnits.length > 0 ? Math.max(...stUnits.map(u => Math.max(12.0, (u.speed_kmh || 38.0) * speedFactor))) : 38.0;
+      const etaMins = (distKm / bestSpeed) * 60.0;
+      return {
+        ...st,
+        distance_km: Math.round(distKm * 100) / 100,
+        eta_minutes: Math.round(etaMins * 10) / 10,
+        total_units: stUnits.length,
+        available_units: availUnits.length,
+        is_regional_fallback: String(st.station_code || '').startsWith('REG-'),
+        source: String(st.station_code || '').startsWith('OSM-') ? 'OSM_LIVE' : (String(st.station_code || '').startsWith('REG-') ? 'REGIONAL_HUB' : 'LOCAL_DEPOT')
+      };
+    }).sort((a, b) => a.distance_km - b.distance_km).slice(0, 12);
+
+    const nearestUnits = units.map(u => {
+      const distKm = haversine(lat, lng, u.latitude, u.longitude);
+      const speed = Math.max(12.0, (u.speed_kmh || 35.0) * speedFactor);
+      const etaMins = (distKm / speed) * 60.0;
+      const capScore = incident ? computeCapabilityScore(incident, u) : 1.0;
+      const st = stations.find(s => s.station_code === u.station_code);
+      return {
+        ...u,
+        distance_km: Math.round(distKm * 100) / 100,
+        eta_minutes: Math.round(etaMins * 10) / 10,
+        capability_score: capScore,
+        contact_number: (st && st.contact_number) || '112',
+        source: String(u.station_code || '').startsWith('OSM-') ? 'OSM_LIVE' : (String(u.station_code || '').startsWith('REG-') ? 'REGIONAL_HUB' : 'LOCAL_DEPOT'),
+        rank_score: etaMins * (capScore > 1.0 ? 0.65 : 1.0) + (distKm <= 30.0 ? 0.0 : (distKm - 30.0) * 50.0) - Math.min(10.0, (capScore - 1.0) * 1.6)
+      };
+    }).sort((a, b) => {
+      // Strictly sort by distance ascending for display (with available units flagged)
+      return a.distance_km - b.distance_km;
+    });
+
+    // Mark the single best available nearby unit as recommended
+    const bestAvail = nearestUnits
+      .filter(u => u.status === 'AVAILABLE')
+      .sort((a, b) => a.rank_score - b.rank_score)[0];
+    if (bestAvail) {
+      bestAvail.recommended = true;
+    }
+
+    res.json({
+      latitude: lat,
+      longitude: lng,
+      discovery_source: discovery.source,
+      discovered_new: discovery.discovered,
+      nearest_stations: nearestStations,
+      nearest_units: nearestUnits.slice(0, 20),
+      recommended_unit_code: bestAvail ? bestAvail.unit_code : null
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // All Active Emergency Stations and Attached Fleets
 app.get('/api/stations', (req, res) => {
   db.all(`SELECT * FROM emergency_stations WHERE status = 'ACTIVE'`, [], (err, stations) => {
@@ -579,21 +697,39 @@ app.post('/api/incidents/assign-manual', (req, res) => {
     db.get(`SELECT * FROM units WHERE unit_code = ?`, [unit_code], (err, u) => {
       if (err || !u) return res.status(404).json({ error: 'Unit not found' });
 
-      const distKm = haversine(u.latitude, u.longitude, inc.latitude, inc.longitude);
-      const timeMins = Math.round(((distKm / (u.speed_kmh || 30.0)) * 60.0) * 10) / 10;
-      const rationale = `Human Commander Manual Override: Unit ${u.unit_code} assigned to incident ${inc.incident_code} (Est. ${timeMins} mins travel time).`;
+      const distKm = Math.round(haversine(u.latitude, u.longitude, inc.latitude, inc.longitude) * 100) / 100;
+      const cat = String(inc.category || '').toLowerCase();
+      let speed = u.speed_kmh || 35.0;
+      if (/flood|fire|earthquake/.test(cat)) speed = Math.max(12.0, speed * 0.85);
+      const timeMins = Math.round(((distKm / speed) * 60.0) * 10) / 10;
+      const stCode = u.station_code || 'STATION-01';
+      const stName = u.station_name || 'Emergency Response Station';
+      const supplies = u.supplies_payload || 'Standard Emergency Rescue Supplies';
+      const rationale = `Human Commander Override: Unit ${u.unit_code} dispatched from "${stName}" (${distKm} km away, Est. ${timeMins} mins ETA) with supplies: ${supplies}.`;
+
+      // Release previously assigned unit back to AVAILABLE if reassigning
+      if (inc.assigned_unit_code && inc.assigned_unit_code !== unit_code) {
+        db.run(`UPDATE units SET status = 'AVAILABLE' WHERE unit_code = ?`, [inc.assigned_unit_code]);
+      }
 
       db.run(`UPDATE incidents SET status = 'DISPATCHED', assigned_unit_code = ?, updated_at = CURRENT_TIMESTAMP WHERE incident_code = ?`, [unit_code, incident_code]);
       db.run(`UPDATE units SET status = 'DISPATCHED', last_dispatch_at = CURRENT_TIMESTAMP WHERE unit_code = ?`, [unit_code]);
-      db.run(`INSERT INTO dispatches (incident_code, unit_code, travel_time_minutes, xai_rationale) VALUES (?, ?, ?, ?)`, [incident_code, unit_code, timeMins, rationale]);
+      db.run(
+        `INSERT INTO dispatches (incident_code, unit_code, station_code, station_name, distance_km, travel_time_minutes, supplies_dispatched, xai_rationale) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [incident_code, unit_code, stCode, stName, distKm, timeMins, supplies, rationale]
+      );
 
-      broadcastWS({ event: 'MANUAL_DISPATCH', incident_code, unit_code });
+      broadcastWS({ event: 'MANUAL_DISPATCH', incident_code, unit_code, station_code: stCode, station_name: stName, distance_km: distKm, travel_time_minutes: timeMins });
 
       res.json({
         status: 'success',
         incident_code,
         unit_code,
+        station_code: stCode,
+        station_name: stName,
+        distance_km: distKm,
         travel_time_minutes: timeMins,
+        supplies_dispatched: supplies,
         rationale
       });
     });
@@ -602,13 +738,31 @@ app.post('/api/incidents/assign-manual', (req, res) => {
 
 // Automated AI MILP Resource Optimization Solver Endpoint
 app.post('/api/ml/optimize-dispatch', (req, res) => {
-  db.all(`SELECT * FROM incidents WHERE status != 'DISPATCHED'`, [], (err, unassigned) => {
+  const targetCode = (req.body && req.body.incident_code) ? String(req.body.incident_code).trim() : null;
+  const incSql = targetCode
+    ? `SELECT * FROM incidents WHERE incident_code = ?`
+    : `SELECT * FROM incidents WHERE status != 'DISPATCHED'`;
+  const incParams = targetCode ? [targetCode] : [];
+
+  db.all(incSql, incParams, async (err, unassigned) => {
     if (err) return res.status(500).json({ error: err.message });
-    db.all(`SELECT * FROM units WHERE status = 'AVAILABLE'`, [], async (err, availableUnits) => {
+    if (!unassigned || unassigned.length === 0) {
+      return res.json({ dispatch_plan: [], message: 'No matching incidents to optimize.' });
+    }
+
+    // Ensure real nearby emergency stations exist for every target incident coordinate
+    for (const inc of unassigned) {
+      await ensureNearbyStationsInDb(db, parseFloat(inc.latitude), parseFloat(inc.longitude), 25);
+    }
+
+    // If re-optimizing a specific incident, include its currently assigned unit as eligible
+    const prevUnitCodes = new Set(unassigned.map(i => i.assigned_unit_code).filter(Boolean));
+    db.all(`SELECT * FROM units`, [], async (err, allUnits) => {
       if (err) return res.status(500).json({ error: err.message });
 
-      if (unassigned.length === 0 || availableUnits.length === 0) {
-        return res.json({ dispatch_plan: [], message: 'No unassigned incidents or available units.' });
+      const availableUnits = (allUnits || []).filter(u => u.status === 'AVAILABLE' || (targetCode && prevUnitCodes.has(u.unit_code)));
+      if (availableUnits.length === 0) {
+        return res.json({ dispatch_plan: [], message: 'No available units found.' });
       }
 
       let optRes = await callMLMicroservice('/optimize/dispatch', {
@@ -624,34 +778,43 @@ app.post('/api/ml/optimize-dispatch', (req, res) => {
         dispatchPlan = [];
 
         for (let inc of unassigned) {
-          let bestUnit = null;
-          let minTime = Infinity;
-          for (let u of availableUnits) {
-            if (assignedUnitIds.has(u.unit_code)) continue;
-            const distKm = haversine(u.latitude, u.longitude, inc.latitude, inc.longitude);
-            const timeMins = (distKm / (u.speed_kmh || 30.0)) * 60.0;
-            if (timeMins < minTime) {
-              minTime = timeMins;
-              bestUnit = u;
-            }
-          }
-
+          const candidates = availableUnits.filter(u => !assignedUnitIds.has(u.unit_code));
+          const { bestUnit, bestDist, bestTime } = findBestStationUnit(inc, candidates);
           if (bestUnit) {
             assignedUnitIds.add(bestUnit.unit_code);
+            const dKm = Math.round(bestDist * 100) / 100;
+            const tMins = Math.round(bestTime * 10) / 10;
             dispatchPlan.push({
               unit_code: bestUnit.unit_code,
               incident_code: inc.incident_code,
-              travel_time_minutes: Math.round(minTime * 10) / 10,
-              xai_rationale: `Unit ${bestUnit.unit_code} assigned: Shortest travel time of ${Math.round(minTime * 10) / 10} mins to priority incident (Severity ${inc.composite_severity.toFixed(1)}).`
+              station_code: bestUnit.station_code || 'STATION-01',
+              station_name: bestUnit.station_name || 'Nearest Emergency Station',
+              distance_km: dKm,
+              travel_time_minutes: tMins,
+              supplies_payload: bestUnit.supplies_payload || 'Standard Emergency Rescue Supplies',
+              xai_rationale: `Dispatched from nearest station "${bestUnit.station_name}" (${dKm} km away). Fastest arrival: ${tMins} mins with ${bestUnit.type}.`
             });
           }
         }
       }
 
       for (let item of dispatchPlan) {
-        db.run(`UPDATE incidents SET status = 'DISPATCHED', assigned_unit_code = ? WHERE incident_code = ?`, [item.unit_code, item.incident_code]);
+        const incMatch = unassigned.find(i => i.incident_code === item.incident_code);
+        const unitMatch = availableUnits.find(u => u.unit_code === item.unit_code);
+        if (incMatch && incMatch.assigned_unit_code && incMatch.assigned_unit_code !== item.unit_code) {
+          db.run(`UPDATE units SET status = 'AVAILABLE' WHERE unit_code = ?`, [incMatch.assigned_unit_code]);
+        }
+        const stCode = item.station_code || (unitMatch && unitMatch.station_code) || 'STATION-01';
+        const stName = item.station_name || (unitMatch && unitMatch.station_name) || 'Nearest Emergency Station';
+        const dKm = item.distance_km != null ? item.distance_km : (incMatch && unitMatch ? Math.round(haversine(unitMatch.latitude, unitMatch.longitude, incMatch.latitude, incMatch.longitude) * 100) / 100 : 0);
+        const supplies = item.supplies_payload || (unitMatch && unitMatch.supplies_payload) || 'Standard Emergency Rescue Supplies';
+
+        db.run(`UPDATE incidents SET status = 'DISPATCHED', assigned_unit_code = ?, updated_at = CURRENT_TIMESTAMP WHERE incident_code = ?`, [item.unit_code, item.incident_code]);
         db.run(`UPDATE units SET status = 'DISPATCHED', last_dispatch_at = CURRENT_TIMESTAMP WHERE unit_code = ?`, [item.unit_code]);
-        db.run(`INSERT INTO dispatches (incident_code, unit_code, travel_time_minutes, xai_rationale) VALUES (?, ?, ?, ?)`, [item.incident_code, item.unit_code, item.travel_time_minutes, item.xai_rationale]);
+        db.run(
+          `INSERT INTO dispatches (incident_code, unit_code, station_code, station_name, distance_km, travel_time_minutes, supplies_dispatched, xai_rationale) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [item.incident_code, item.unit_code, stCode, stName, dKm, item.travel_time_minutes, supplies, item.xai_rationale]
+        );
       }
 
       broadcastWS({ event: 'OPTIMIZATION_COMPLETED', plan: dispatchPlan });

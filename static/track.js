@@ -3,6 +3,8 @@ let trackMap = null;
 let victimMarker = null;
 let unitMarker = null;
 let stationMarker = null;
+let nearbyMarkersLayer = null;
+let lastNearbyIncidentCode = null;
 let trajectoryLine = null;
 let currentIncidentCode = null;
 let pollInterval = null;
@@ -110,6 +112,7 @@ async function fetchAllIncidents() {
       const chosen = select.value;
       if (chosen && chosen !== currentIncidentCode) {
         currentIncidentCode = chosen;
+        lastNearbyIncidentCode = null;
         hasFitBounds = false;
         try {
           localStorage.setItem('lifeline_active_incident', JSON.stringify({ code: chosen }));
@@ -184,6 +187,7 @@ function setupLookupControls() {
       if (res.ok && data.incident) {
         const foundCode = data.incident.incident_code;
         currentIncidentCode = foundCode;
+        lastNearbyIncidentCode = null;
         hasFitBounds = false;
 
         try {
@@ -229,6 +233,124 @@ function setupLookupControls() {
         performLookup();
       }
     });
+  }
+}
+
+function formatEta(minutes) {
+  const m = Number(minutes);
+  if (!isFinite(m) || m < 0) return 'Calculating...';
+  if (m < 1) return '< 1 min';
+  if (m < 60) return `${m.toFixed(1)} mins`;
+  const hrs = Math.floor(m / 60);
+  const rem = Math.round(m % 60);
+  return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, s => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[s]));
+}
+
+async function fetchAndRenderNearbyResources(incCode, vLat, vLng) {
+  const grid = document.getElementById('nearbyStationsGrid');
+  const badge = document.getElementById('nearbySourceBadge');
+  if (!grid || !incCode) return;
+
+  try {
+    const res = await fetch(`/api/nearby-resources?code=${encodeURIComponent(incCode)}&lat=${encodeURIComponent(vLat)}&lng=${encodeURIComponent(vLng)}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const stations = data.nearest_stations || [];
+
+    if (badge) {
+      if (data.discovery_source === 'OSM_LIVE' || stations.some(s => s.source === 'OSM_LIVE')) {
+        badge.className = 'text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg font-bold';
+        badge.innerHTML = `<i class="fa-solid fa-satellite-dish mr-1"></i> Live Nearby Facilities Found`;
+      } else if (data.discovery_source === 'DB_CACHE') {
+        badge.className = 'text-[11px] text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-lg font-bold';
+        badge.innerHTML = `<i class="fa-solid fa-database mr-1"></i> Local Station Network`;
+      } else {
+        badge.className = 'text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg font-bold';
+        badge.innerHTML = `<i class="fa-solid fa-triangle-exclamation mr-1"></i> Regional Hubs (Dial 112)`;
+      }
+    }
+
+    if (stations.length === 0) {
+      grid.innerHTML = `<div class="col-span-full text-slate-500 py-4 text-center">No nearby stations returned. Please dial national emergency helpline <strong>112</strong> immediately.</div>`;
+      return;
+    }
+
+    grid.innerHTML = stations.slice(0, 6).map((st, idx) => {
+      let icon = 'fa-building-shield text-indigo-600 bg-indigo-50 border-indigo-200';
+      if (/fire/i.test(st.station_type)) icon = 'fa-fire-flame-curved text-orange-600 bg-orange-50 border-orange-200';
+      else if (/hospital|medical|trauma/i.test(st.station_type)) icon = 'fa-hospital text-emerald-600 bg-emerald-50 border-emerald-200';
+      else if (/water|boat|flood/i.test(st.station_type)) icon = 'fa-sailboat text-blue-600 bg-blue-50 border-blue-200';
+      else if (/police|rapid/i.test(st.station_type)) icon = 'fa-shield-halved text-sky-600 bg-sky-50 border-sky-200';
+
+      const srcLabel = st.source === 'OSM_LIVE'
+        ? `<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">Verified Local</span>`
+        : (st.source === 'REGIONAL_HUB'
+          ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-bold">Regional Hub</span>`
+          : `<span class="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">Local Depot</span>`);
+
+      const phone = (st.contact_number || '112').trim();
+      const phoneHref = `tel:${phone.replace(/[^0-9+]/g, '')}`;
+      const isClosest = idx === 0;
+
+      return `
+        <div class="p-3.5 rounded-xl border ${isClosest ? 'border-emerald-300 bg-emerald-50/40' : 'border-slate-200 bg-slate-50/70'} flex items-start justify-between gap-3">
+          <div class="flex items-start gap-2.5 min-w-0">
+            <div class="w-9 h-9 rounded-xl border ${icon} flex items-center justify-center shrink-0 text-sm">
+              <i class="fa-solid ${icon.split(' ')[0]}"></i>
+            </div>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                ${isClosest ? `<span class="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-bold uppercase">Nearest</span>` : ''}
+                ${srcLabel}
+              </div>
+              <div class="font-bold text-slate-900 truncate mt-1" title="${escapeHtml(st.name)}">${escapeHtml(st.name)}</div>
+              <div class="text-[11px] text-slate-500 truncate">${escapeHtml(st.station_type)} • ${st.available_units}/${st.total_units} ready</div>
+            </div>
+          </div>
+          <div class="text-right shrink-0 space-y-1">
+            <div class="text-xs font-black text-slate-900">${st.distance_km.toFixed(2)} km</div>
+            <div class="text-[10px] font-semibold text-emerald-700">ETA ${formatEta(st.eta_minutes)}</div>
+            <a href="${phoneHref}" class="inline-flex items-center gap-1 text-[10px] font-mono font-bold text-slate-700 hover:text-indigo-700 bg-white border border-slate-200 px-2 py-0.5 rounded-md">
+              <i class="fa-solid fa-phone text-[9px]"></i> ${escapeHtml(phone)}
+            </a>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    // Plot nearby station markers on the Leaflet map
+    if (trackMap) {
+      if (!nearbyMarkersLayer) {
+        nearbyMarkersLayer = L.layerGroup().addTo(trackMap);
+      } else {
+        nearbyMarkersLayer.clearLayers();
+      }
+      stations.slice(0, 8).forEach(st => {
+        if (!st.latitude || !st.longitude) return;
+        let bg = '#64748b';
+        if (/fire/i.test(st.station_type)) bg = '#ea580c';
+        else if (/hospital|medical|trauma/i.test(st.station_type)) bg = '#059669';
+        else if (/water|boat|flood/i.test(st.station_type)) bg = '#2563eb';
+        else if (/police|rapid/i.test(st.station_type)) bg = '#0284c7';
+
+        const icon = L.divIcon({
+          className: 'nb-pin',
+          html: `<div style="background-color:${bg}; width:20px; height:20px; border-radius:6px; border:2px solid white; display:flex; align-items:center; justify-content:center; color:white; font-size:9px; box-shadow:0 2px 6px rgba(0,0,0,0.3);"><i class="fa-solid fa-plus"></i></div>`,
+          iconSize: [20, 20]
+        });
+        L.marker([st.latitude, st.longitude], { icon })
+          .bindPopup(`<b>${escapeHtml(st.name)}</b><br>${escapeHtml(st.station_type)}<br>${st.distance_km.toFixed(2)} km • ETA ${formatEta(st.eta_minutes)}<br>Helpline: ${escapeHtml(st.contact_number || '112')}`)
+          .addTo(nearbyMarkersLayer);
+      });
+    }
+  } catch (err) {
+    console.error('Nearby resources fetch error:', err);
   }
 }
 
@@ -332,8 +454,19 @@ async function fetchIncidentTracker() {
       if (distEl) distEl.innerText = `${sDistKm.toFixed(2)} km from disaster site`;
       if (vehTypeEl) vehTypeEl.innerText = unit ? `${unit.type} (${unit.unit_code})` : (inc.assigned_unit_code || 'Dispatched Team');
       if (transitEtaEl) {
-        const tTime = (disp && typeof disp.travel_time_minutes === 'number') ? disp.travel_time_minutes.toFixed(1) : ((sDistKm / 40.0) * 60.0).toFixed(1);
-        transitEtaEl.innerText = `${tTime} mins fastest arrival`;
+        const tTime = (disp && typeof disp.travel_time_minutes === 'number') ? disp.travel_time_minutes : ((sDistKm / 40.0) * 60.0);
+        transitEtaEl.innerText = `${formatEta(tTime)} fastest arrival`;
+      }
+
+      const stBadge = document.getElementById('stationBadge');
+      if (stBadge) {
+        if (sDistKm > 30) {
+          stBadge.className = 'text-xs font-bold uppercase tracking-wider text-amber-800 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded-md flex items-center gap-1';
+          stBadge.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Regional Hub Alerted (>30 km — Check Local Facilities Below)`;
+        } else {
+          stBadge.className = 'text-xs font-bold uppercase tracking-wider text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md flex items-center gap-1';
+          stBadge.innerHTML = `<i class="fa-solid fa-bolt"></i> Nearest Emergency Station Dispatched`;
+        }
       }
 
       if (iconEl) {
@@ -387,8 +520,8 @@ async function fetchIncidentTracker() {
           else if (/blanket|tent|shelter/.test(lower)) icon = 'fa-solid fa-campground text-teal-400';
           else if (/stretcher/.test(lower)) icon = 'fa-solid fa-bed text-indigo-400';
 
-          return `<span class="bg-slate-950 text-slate-200 border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 shadow-sm">
-            <i class="${icon}"></i> ${item}
+          return `<span class="bg-slate-100 text-slate-800 border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 shadow-sm">
+            <i class="${icon}"></i> ${escapeHtml(item)}
           </span>`;
         }).join('');
       } else {
@@ -397,6 +530,11 @@ async function fetchIncidentTracker() {
     }
 
     // Update Assigned Rescue Unit & Trajectory
+    if (lastNearbyIncidentCode !== inc.incident_code && !isNaN(vLat) && !isNaN(vLng)) {
+      lastNearbyIncidentCode = inc.incident_code;
+      fetchAndRenderNearbyResources(inc.incident_code, vLat, vLng);
+    }
+
     if (unit || inc.assigned_unit_code) {
       const unitCode = unit ? unit.unit_code : inc.assigned_unit_code;
       const uLat = unit ? parseFloat(unit.latitude) : (vLat + 0.012);
@@ -408,8 +546,10 @@ async function fetchIncidentTracker() {
       const distKm = (!isNaN(uLat) && !isNaN(vLat)) ? haversine(uLat, uLng, vLat, vLng) : 0;
       const timeMins = (disp && typeof disp.travel_time_minutes === 'number') ? disp.travel_time_minutes : ((distKm / Math.max(10.0, speed)) * 60.0);
 
-      document.getElementById('etaTitle').innerText = `ETA: ${timeMins.toFixed(1)} Minutes`;
-      document.getElementById('etaSub').innerText = `Dispatched from ${originStation}. Unit ${unitCode} (${uType}) is en route to location.`;
+      document.getElementById('etaTitle').innerText = `ETA: ${formatEta(timeMins)}`;
+      document.getElementById('etaSub').innerText = distKm > 30
+        ? `No unit within 30 km in cache. Alerted ${originStation} (${unitCode}). See closest verified local facilities below or dial 112.`
+        : `Dispatched from ${originStation}. Unit ${unitCode} (${uType}) is en route to location.`;
       document.getElementById('distDisplay').innerText = `${distKm.toFixed(2)} km`;
       document.getElementById('unitCodeDisplay').innerText = unitCode;
 

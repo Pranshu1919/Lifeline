@@ -7,8 +7,25 @@ if (!sessionStorage.getItem('lifeline_admin_auth')) {
 // LifeLine Incident Detail & Human Manual Resource Manager JS Engine
 let detailMap;
 let incidentMarker = null;
+let nearbyAdminLayer = null;
 let currentIncidentCode = "INC-2026-0001";
 let currentIncidentData = null;
+
+function formatEta(minutes) {
+  const m = Number(minutes);
+  if (!isFinite(m) || m < 0) return 'Calculating...';
+  if (m < 1) return '< 1 min';
+  if (m < 60) return `${m.toFixed(1)} mins`;
+  const hrs = Math.floor(m / 60);
+  const rem = Math.round(m % 60);
+  return rem > 0 ? `${hrs} hr ${rem} min` : `${hrs} hr`;
+}
+
+function escapeHtml(str) {
+  return String(str || '').replace(/[&<>"']/g, s => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[s]));
+}
 
 document.addEventListener("DOMContentLoaded", () => {
   const urlParams = new URLSearchParams(window.location.search);
@@ -147,20 +164,104 @@ async function fetchIncidentDetails() {
 
 async function fetchUnits() {
   try {
-    const res = await fetch('/api/units');
+    const res = await fetch(`/api/nearby-resources?code=${encodeURIComponent(currentIncidentCode)}`);
     const data = await res.json();
-    const units = data.units || [];
+    const units = data.nearest_units || [];
+    const stations = data.nearest_stations || [];
 
     const select = document.getElementById('unitSelect');
-    select.innerHTML = units.map(u => `
-      <option value="${u.unit_code}">
-        ${u.unit_code} - ${u.type} [${u.station_name || 'Station'}] (${u.status})
-      </option>
-    `).join('');
+    if (select) {
+      if (units.length === 0) {
+        select.innerHTML = `<option value="">No units found</option>`;
+      } else {
+        select.innerHTML = units.map(u => {
+          const rec = u.recommended ? '★ BEST MATCH • ' : '';
+          return `<option value="${u.unit_code}" ${u.recommended ? 'selected' : ''}>
+            ${rec}${u.distance_km.toFixed(2)} km (ETA ${formatEta(u.eta_minutes)}) — ${u.unit_code} [${u.station_name || 'Station'}] (${u.status})
+          </option>`;
+        }).join('');
+      }
+    }
+
+    const badge = document.getElementById('nearbyAdminBadge');
+    if (badge) {
+      badge.innerText = data.discovery_source === 'OSM_LIVE' || stations.some(s => s.source === 'OSM_LIVE')
+        ? 'Live OSM Facilities'
+        : (data.discovery_source === 'DB_CACHE' ? 'Local Network' : 'Regional Hubs');
+    }
+
+    const listEl = document.getElementById('nearbyAdminList');
+    if (listEl) {
+      if (units.length === 0) {
+        listEl.innerHTML = `<div class="text-slate-500 text-center py-3">No nearby response units found.</div>`;
+      } else {
+        listEl.innerHTML = units.slice(0, 8).map(u => {
+          const isAvail = u.status === 'AVAILABLE';
+          const isCurr = currentIncidentData && currentIncidentData.assigned_unit_code === u.unit_code;
+          const borderCls = u.recommended
+            ? 'border-emerald-300 bg-emerald-50/50'
+            : (isCurr ? 'border-amber-300 bg-amber-50/50' : 'border-slate-200 bg-slate-50');
+          return `
+            <div class="p-2.5 rounded-xl border ${borderCls} flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1">
+                  ${u.recommended ? `<span class="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-bold">BEST</span>` : ''}
+                  ${isCurr ? `<span class="px-1.5 py-0.5 rounded bg-amber-600 text-white text-[9px] font-bold">ASSIGNED</span>` : ''}
+                  <span class="font-mono font-bold text-slate-900 text-[11px]">${escapeHtml(u.unit_code)}</span>
+                </div>
+                <div class="text-[11px] text-slate-700 truncate">${escapeHtml(u.station_name || 'Station')}</div>
+                <div class="text-[10px] text-slate-500">${u.distance_km.toFixed(2)} km • ETA ${formatEta(u.eta_minutes)} • ${escapeHtml(u.status)}</div>
+              </div>
+              ${isCurr
+                ? `<span class="text-[10px] font-bold text-amber-700 shrink-0">Active</span>`
+                : `<button type="button" onclick="quickDispatchUnit('${escapeHtml(u.unit_code)}')" class="shrink-0 px-2.5 py-1.5 rounded-lg text-[10px] font-bold transition cursor-pointer ${isAvail ? 'bg-slate-900 hover:bg-emerald-700 text-white' : 'bg-slate-200 hover:bg-slate-300 text-slate-700'}">Dispatch</button>`
+              }
+            </div>
+          `;
+        }).join('');
+      }
+    }
+
+    if (detailMap) {
+      if (!nearbyAdminLayer) {
+        nearbyAdminLayer = L.layerGroup().addTo(detailMap);
+      } else {
+        nearbyAdminLayer.clearLayers();
+      }
+      const pts = [];
+      if (currentIncidentData && !isNaN(currentIncidentData.latitude)) {
+        pts.push([currentIncidentData.latitude, currentIncidentData.longitude]);
+      }
+      stations.slice(0, 8).forEach(st => {
+        if (!st.latitude || !st.longitude) return;
+        pts.push([st.latitude, st.longitude]);
+        let bg = '#4f46e5';
+        if (/fire/i.test(st.station_type)) bg = '#ea580c';
+        else if (/hospital|medical|trauma/i.test(st.station_type)) bg = '#059669';
+        else if (/water|boat|flood/i.test(st.station_type)) bg = '#2563eb';
+        const icon = L.divIcon({
+          className: 'adm-nb-pin',
+          html: `<div style="background-color:${bg}; width:22px; height:22px; border-radius:6px; border:2px solid white; display:flex; align-items:center; justify-content:center; color:white; font-size:10px; box-shadow:0 2px 6px rgba(0,0,0,0.3);"><i class="fa-solid fa-building-shield"></i></div>`,
+          iconSize: [22, 22]
+        });
+        L.marker([st.latitude, st.longitude], { icon })
+          .bindPopup(`<b>${escapeHtml(st.name)}</b><br>${escapeHtml(st.station_type)}<br>${st.distance_km.toFixed(2)} km • ETA ${formatEta(st.eta_minutes)}`)
+          .addTo(nearbyAdminLayer);
+      });
+      if (pts.length > 1) {
+        detailMap.fitBounds(pts, { padding: [35, 35], maxZoom: 14 });
+      }
+    }
   } catch (err) {
-    console.error("Error fetching units:", err);
+    console.error("Error fetching nearby units:", err);
   }
 }
+
+window.quickDispatchUnit = async function(unitCode) {
+  const select = document.getElementById('unitSelect');
+  if (select) select.value = unitCode;
+  await handleManualAssign();
+};
 
 async function handleManualAssign() {
   const selectedUnitCode = document.getElementById('unitSelect').value;
@@ -208,7 +309,7 @@ async function handleAiAssign() {
     const res = await fetch('/api/ml/optimize-dispatch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({})
+      body: JSON.stringify({ incident_code: currentIncidentCode })
     });
 
     const data = await res.json();

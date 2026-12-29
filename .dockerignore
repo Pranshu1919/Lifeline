@@ -7,6 +7,7 @@ __pycache__/
 
 # Heavy raw datasets (models are already trained and saved as .pt and .pkl)
 CrisisMMD_v2.0/
+datasets_extra/
 uploads/*
 !uploads/.gitkeep
 

@@ -26,12 +26,16 @@ device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 1. Load CrisisMMD NLP Model & Vectorizer
+# 1. Load Multi-Dataset NLP Triage Model & Binary Disaster Gatekeeper
 CRISISMMD_MODEL_PATH = os.path.join(BASE_DIR, "crisismmd_model.pkl")
 CRISISMMD_VEC_PATH = os.path.join(BASE_DIR, "crisismmd_vectorizer.pkl")
+GATEKEEPER_MODEL_PATH = os.path.join(BASE_DIR, "crisismmd_gatekeeper.pkl")
+GATEKEEPER_VEC_PATH = os.path.join(BASE_DIR, "crisismmd_gatekeeper_vec.pkl")
 
 crisismmd_model = None
 crisismmd_vectorizer = None
+gatekeeper_model = None
+gatekeeper_vectorizer = None
 
 try:
     if os.path.exists(CRISISMMD_MODEL_PATH) and os.path.exists(CRISISMMD_VEC_PATH):
@@ -39,9 +43,15 @@ try:
             crisismmd_model = pickle.load(f)
         with open(CRISISMMD_VEC_PATH, 'rb') as f:
             crisismmd_vectorizer = pickle.load(f)
-        print("✅ [ML Microservice] CrisisMMD v2.0 NLP Model & Vectorizer loaded!")
+        print("✅ [ML Microservice] Upgraded Multi-Dataset NLP Triage Model & Vectorizer loaded!")
+    if os.path.exists(GATEKEEPER_MODEL_PATH) and os.path.exists(GATEKEEPER_VEC_PATH):
+        with open(GATEKEEPER_MODEL_PATH, 'rb') as f:
+            gatekeeper_model = pickle.load(f)
+        with open(GATEKEEPER_VEC_PATH, 'rb') as f:
+            gatekeeper_vectorizer = pickle.load(f)
+        print("✅ [ML Microservice] Trained Binary Disaster Gatekeeper (Kaggle+CrisisMMD+CrisisNLP+India) loaded!")
 except Exception as e:
-    print(f"⚠️ [ML Microservice] Error loading CrisisMMD NLP model: {e}")
+    print(f"⚠️ [ML Microservice] Error loading NLP models: {e}")
 
 # 2. Load CrisisMMD PyTorch Vision Models (Authenticity & Damage Severity)
 AUTH_WEIGHTS_PATH = os.path.join(BASE_DIR, "crisismmd_vision_authenticity.pt")
@@ -233,12 +243,22 @@ def verify_disaster_report(text, image_path=None, category=None, needs=None):
     crisis_matches = [term for term in CRISIS_DISASTER_TERMS if re.search(r'\b' + re.escape(term) + r'\b', text_lower)]
     crisis_count = len(crisis_matches)
 
-    # 4. CrisisMMD ML Text Classification
+    # 4. Trained Multi-Dataset Disaster Gatekeeper + 8-Class Triage Classification
+    clean_t = clean_tweet_text(text_raw)
     ml_category = "General Disaster Alert"
     ml_confidence = 0.50
+    gk_disaster_prob = None
+
+    if gatekeeper_model and gatekeeper_vectorizer:
+        try:
+            gk_vec = gatekeeper_vectorizer.transform([clean_t])
+            gk_probs = gatekeeper_model.predict_proba(gk_vec)[0]
+            gk_disaster_prob = float(gk_probs[1])
+        except Exception as e:
+            print("Gatekeeper inference error:", e)
+
     if crisismmd_model and crisismmd_vectorizer:
         try:
-            clean_t = clean_tweet_text(text_raw)
             vec = crisismmd_vectorizer.transform([clean_t])
             ml_pred = crisismmd_model.predict(vec)[0]
             probs = crisismmd_model.predict_proba(vec)[0]
@@ -247,14 +267,27 @@ def verify_disaster_report(text, image_path=None, category=None, needs=None):
         except Exception as e:
             print("NLP Inference error:", e)
 
-    # If 0 disaster terms found AND text has no crisis semantics
-    if crisis_count == 0:
+    # Reject if 0 crisis lexicon hits AND trained ML gatekeeper doesn't strongly confirm a disaster
+    if crisis_count == 0 and (gk_disaster_prob is None or gk_disaster_prob < 0.72):
         return {
             'is_fake': True,
-            'authenticity_score': 0.18,
+            'authenticity_score': round(gk_disaster_prob, 2) if gk_disaster_prob is not None else 0.18,
             'fake_reason': "No physical hazard, accident, casualty, or life-threatening distress signals detected in description.",
             'category': 'Non-Emergency',
-            'confidence': 0.85,
+            'confidence': round(1.0 - gk_disaster_prob, 2) if gk_disaster_prob is not None else 0.85,
+            'text_severity': 0.0,
+            'visual_severity': 0.0,
+            'composite_severity': 0.0,
+            'warning_message': "PLEASE DO NOT SUBMIT FAKE DISASTER REPORTS. Emergency rescue teams, boats, and ambulances are strictly prioritized for genuine life-threatening disaster events."
+        }
+    # Also reject if ML gatekeeper is very confident it is non-emergency/irrelevant AND weak lexicon
+    if gk_disaster_prob is not None and gk_disaster_prob < 0.15 and crisis_count < 2:
+        return {
+            'is_fake': True,
+            'authenticity_score': round(gk_disaster_prob, 2),
+            'fake_reason': f"Flagged as non-emergency or irrelevant report by ML Gatekeeper (disaster probability: {gk_disaster_prob:.2f}).",
+            'category': 'Non-Emergency',
+            'confidence': round(1.0 - gk_disaster_prob, 2),
             'text_severity': 0.0,
             'visual_severity': 0.0,
             'composite_severity': 0.0,
@@ -304,7 +337,8 @@ def verify_disaster_report(text, image_path=None, category=None, needs=None):
         }
 
     # 6. Genuine Disaster Confirmed
-    authenticity_score = round(min(0.98, 0.70 + (crisis_count * 0.06)), 2)
+    lex_auth = min(0.98, 0.70 + (crisis_count * 0.06))
+    authenticity_score = round((0.6 * gk_disaster_prob + 0.4 * lex_auth), 2) if gk_disaster_prob is not None else round(lex_auth, 2)
 
     # Compute text severity based on urgency signals
     urgency = 3.5
@@ -330,7 +364,7 @@ def verify_disaster_report(text, image_path=None, category=None, needs=None):
         'is_authentic_image': is_image_authentic,
         'fake_reason': None,
         'matched_crisis_signals': crisis_matches[:5],
-        'model_source': 'CrisisMMD Multi-Modal AI Gatekeeper'
+        'model_source': 'LifeLine v3 Multi-Dataset AI Gatekeeper (CrisisMMD + CrisisNLP + Kaggle + MEDIC)'
     }
 
 # 1. Multi-Modal Verification Gatekeeper Endpoint
@@ -400,8 +434,8 @@ def predict_image():
         'model_source': 'CrisisMMD PyTorch MobileNetV3 Models'
     })
 
-def calculate_capability_match(unit_capabilities, unit_type, incident_category, incident_text, incident_demands):
-    text_corpus = f"{incident_category} {incident_text} {incident_demands}".lower()
+def calculate_capability_match(unit_capabilities, unit_type, incident_category, incident_text, incident_demands, incident_needs=''):
+    text_corpus = f"{incident_category} {incident_text} {incident_demands} {incident_needs}".lower()
     cap_corpus = f"{unit_capabilities} {unit_type}".lower()
     
     score = 1.0
@@ -453,10 +487,20 @@ def optimize_dispatch():
                 u.get('type', ''),
                 k.get('category', ''),
                 k.get('description', ''),
-                k.get('demands', '')
+                k.get('demands', ''),
+                k.get('needs', '')
             )
             
-            cost = (travel_time_mins * 2.0 / (cap_score * max(0.5, sev))) - (1500.0 * sev * cap_score)
+            # Proximity-first cost function:
+            # - Actual travel time (minutes) dominates so a distant specialist NEVER beats a nearby responder.
+            # - Capability match grants a realistic time-equivalent bonus (max ~8 mins) to choose the best-equipped
+            #   unit among nearby depots.
+            # - Any unit beyond 30 km incurs a steep distance penalty so local depots are strictly preferred.
+            match_bonus_mins = min(10.0, (cap_score - 1.0) * 1.6)
+            eff_travel = travel_time_mins * (0.65 if cap_score > 1.0 else 1.0)
+            far_penalty = 0.0 if dist_km <= 30.0 else (dist_km - 30.0) * 50.0
+            priority_bonus = 1000.0 * sev if dist_km <= 50.0 else 0.0
+            cost = eff_travel + far_penalty - match_bonus_mins - priority_bonus
             c.append(cost)
 
     c = np.array(c)
@@ -551,9 +595,13 @@ def optimize_dispatch():
                 u.get('type', ''),
                 k.get('category', ''),
                 k.get('description', ''),
-                k.get('demands', '')
+                k.get('demands', ''),
+                k.get('needs', '')
             )
-            eff_time = time_mins / cap_score
+            match_bonus_mins = min(10.0, (cap_score - 1.0) * 1.6)
+            eff_travel = time_mins * (0.65 if cap_score > 1.0 else 1.0)
+            far_penalty = 0.0 if dist_km <= 30.0 else (dist_km - 30.0) * 50.0
+            eff_time = eff_travel + far_penalty - match_bonus_mins
             if eff_time < min_eff_time:
                 min_eff_time = eff_time
                 best_u = u

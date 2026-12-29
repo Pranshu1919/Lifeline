@@ -11,6 +11,7 @@ uploads/*
 
 # Datasets
 CrisisMMD_v2.0/
+datasets_extra/
 
 # Documents, Reports & Archives
 documents/
